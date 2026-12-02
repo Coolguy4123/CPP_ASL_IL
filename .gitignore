@@ -44,7 +44,6 @@ __pycache__/
 
 # Local datasets and generated data
 images/
-*.csv
 *.json
 *.pkl
 *.pickle
