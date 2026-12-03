@@ -27,7 +27,7 @@ def make_pos_weight(train_loader):
     return torch.tensor((move == 1).sum() / max((move == 0).sum(), 1), dtype=torch.float32)
 
 
-def compute_loss(stop_logit, steer_scaled, move, steer, pos_weight, steer_std):
+def compute_loss(stop_logit, steer_scaled, move, steer, pos_weight, steer_std, parts=False):
     """
     All tensors are (batch, horizon): one number per future step.
     stop  : BCE with logits (stop = 1 - move), stops weighted by pos_weight.
@@ -37,23 +37,23 @@ def compute_loss(stop_logit, steer_scaled, move, steer, pos_weight, steer_std):
     stop_loss = F.binary_cross_entropy_with_logits(stop_logit, 1 - move, pos_weight=pos_weight)
     per_step = (steer_scaled - steer / steer_std).abs()
     steer_loss = (per_step * move).sum() / move.sum().clamp(min=1)
-    return stop_loss + steer_loss
+    return (stop_loss, steer_loss) if parts else stop_loss + steer_loss      # parts=True: for logging the two losses
 
 
-def batch_loss(model, batch, pos_weight, steer_std):
+def batch_loss(model, batch, pos_weight, steer_std, parts=False):
     stop_logit, steer_scaled = model(batch["imu"], batch["state"])
-    return compute_loss(stop_logit, steer_scaled, batch["move"], batch["steer"], pos_weight, steer_std)
+    return compute_loss(stop_logit, steer_scaled, batch["move"], batch["steer"], pos_weight, steer_std, parts)
 
 
 @torch.no_grad()
-def predict(model, loader, steer_std):
+def predict(model, loader, steer_std, device="cpu"):
     """Stop probability and steering (real units, clipped to [-1, 1]), both (N, horizon), in dataset order."""
     model.eval()
     stop_prob, steer = [], []
     for batch in loader:
-        stop_logit, steer_scaled = model(batch["imu"], batch["state"])
-        stop_prob.append(torch.sigmoid(stop_logit))
-        steer.append((steer_scaled * steer_std).clamp(-1, 1))
+        stop_logit, steer_scaled = model(batch["imu"].to(device), batch["state"].to(device))
+        stop_prob.append(torch.sigmoid(stop_logit).cpu())
+        steer.append((steer_scaled * steer_std).clamp(-1, 1).cpu())
     return torch.cat(stop_prob).numpy(), torch.cat(steer).numpy()
 
 
