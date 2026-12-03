@@ -6,7 +6,6 @@ import torch
 import torch.nn.functional as F
 
 from src.dataset import get_dataloaders
-from src.metrics import f1_score
 from src.model import Model
 
 
@@ -68,10 +67,9 @@ def eval_loss(model, loader, pos_weight, steer_std):
     return total / n
 
 
-def train(seed=0, horizon=5, epochs=40, patience=6, lr=1e-3, weight_decay=1e-4):
-    """Trains with early stopping on the validation loss. Returns the best model and what evaluate.py needs."""
+def train_model(train_loader, val_loader, seed=0, horizon=5, epochs=40, patience=6, lr=1e-3, weight_decay=1e-4):
+    """Trains with early stopping on the validation loss. Returns the best model and the steering std."""
     set_seed(seed)
-    train_loader, val_loader, test_loader, _ = get_dataloaders(horizon=horizon, verbose=False)
     steer_std = steer_scale(train_loader)
     pos_weight = make_pos_weight(train_loader)
 
@@ -96,16 +94,7 @@ def train(seed=0, horizon=5, epochs=40, patience=6, lr=1e-3, weight_decay=1e-4):
                 break
 
     model.load_state_dict(best_state)
-    return model, steer_std, train_loader, val_loader, test_loader
-
-
-def tune_threshold(stop_prob, stop_true):
-    """Stop threshold with the best F1 on the validation set. Falls back to 0.5 if a class is missing."""
-    if stop_true.sum() == 0 or stop_true.sum() == stop_true.size:
-        return 0.5
-    grid = np.arange(0.05, 0.96, 0.05)
-    scores = [f1_score(stop_true.ravel(), (stop_prob >= t).astype(int).ravel()) for t in grid]
-    return float(grid[int(np.argmax(scores))])
+    return model, steer_std
 
 
 def overfit_one_batch(steps=300, seed=0):

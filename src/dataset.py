@@ -9,6 +9,9 @@ IMU_COLS = [
 ]
 STATE_COLS = ["speed_mps", "yaw_rate_rps"]     # what the vehicle measures about itself
 
+# stop runs we do not trust as decisions (controller glitches, lost connections), see data/stop_reasons_draft.csv
+IGNORE_REASONS = ("random_or_disconnect", "glitch", "uncertain_human")
+
 
 class ILDataset(Dataset):
     """
@@ -23,6 +26,8 @@ class ILDataset(Dataset):
     output (the same question for the next `horizon` frames, 0.2 s apart)
       move  : move_stop at t, t+1, ..., t+horizon-1   (1 = move, 0 = stop)  -> (horizon,)
       steer : steering  at t, t+1, ..., t+horizon-1                         -> (horizon,)
+
+    A sample is skipped if any of its target frames is inside a stop we do not trust (label_ok = False).
     """
 
     def __init__(self, df, window, horizon, stats):
@@ -36,14 +41,20 @@ class ILDataset(Dataset):
         self.state = state.astype(np.float32)
         self.move = df["move_stop"].to_numpy(dtype=np.float32)
         self.steer = df["steering"].to_numpy(dtype=np.float32)
-        self.speed_raw = df["speed_mps"].to_numpy()
 
-        # a sample needs frames t-window .. t+horizon-1, all in the same block (no time gap inside)
+        # raw (not normalized) values, only for the baselines
+        self.speed_raw = df["speed_mps"].to_numpy()
+        self.gyro_z_raw = df["angular_velocity_z_filtered"].to_numpy()
+
+        # a sample needs frames t-window .. t+horizon-1, all in the same block (no time gap inside),
+        # and all its target frames must be trusted
         block = df["block_id"].to_numpy()
+        untrusted = np.r_[0, np.cumsum(~df["label_ok"].to_numpy())]
         self.ends = [
             t for t in range(window, len(df) - horizon + 1)
-            if block[t - window] == block[t + horizon - 1]
+            if block[t - window] == block[t + horizon - 1] and untrusted[t + horizon] == untrusted[t]
         ]
+        self.rows = df["pos"].to_numpy()[self.ends]       # position of each sample in the whole recording
 
     def __len__(self):
         return len(self.ends)
@@ -68,6 +79,10 @@ class ILDataset(Dataset):
         prev = np.array(self.ends) - 1
         return self.move[prev], self.steer[prev], self.speed_raw[prev]
 
+    def current_turn(self):
+        """The latest raw gyro z (frame t) of every sample: how the vehicle is turning right now."""
+        return self.gyro_z_raw[np.array(self.ends)]
+
 
 def get_stats(train_df):
     """Mean/std from the train split only."""
@@ -79,34 +94,85 @@ def get_stats(train_df):
     }
 
 
-def get_dataloaders(csv_path="data/IL_ready.csv", window=10, horizon=5, batch_size=64,
-                    train_frac=0.70, val_frac=0.15, verbose=True):
+def load_table(csv_path="data/IL_ready.csv", reasons_path="data/stop_reasons_draft.csv",
+               ignore_reasons=IGNORE_REASONS):
     """
-    Splits the recording in time order (train | val | test), so no sample can touch two splits.
-    Returns train/val/test loaders and the normalization stats.
+    The recording sorted by time, with
+      pos      : position in the sorted recording
+      label_ok : False on the frames of stop runs we do not trust as decisions
     """
     df = pd.read_csv(csv_path).sort_values("time").reset_index(drop=True)
+    df["pos"] = np.arange(len(df))
 
-    n = len(df)
-    a = int(n * train_frac)
-    b = int(n * (train_frac + val_frac))
-    parts = {"train": df[:a], "val": df[a:b].reset_index(drop=True), "test": df[b:].reset_index(drop=True)}
+    df["label_ok"] = True
+    reasons = pd.read_csv(reasons_path)
+    for _, run in reasons[reasons["reason_v2"].isin(ignore_reasons)].iterrows():
+        # the reasons file was made on the time-sorted rows: check we point at the same frame
+        assert df["image_count"][run.start_frame] == run.image_count, "stop_reasons file does not match the data"
+        df.loc[run.start_frame : run.start_frame + run.length - 1, "label_ok"] = False
+    return df
 
+
+def make_loaders(parts, window, horizon, batch_size, verbose, tag=""):
+    """parts: {"train": df, "val": df, "test": df}. Statistics come from the train part only."""
     stats = get_stats(parts["train"])
     sets = {name: ILDataset(part, window, horizon, stats) for name, part in parts.items()}
-
     if verbose:
         for name, ds in sets.items():
             move, _ = ds.future()
-            print(f"{name}: {len(ds)} samples | stop share per step: {np.round(1 - move.mean(0), 3)}")
+            print(f"{tag}{name}: {len(ds)} samples | stop share per step: {np.round(1 - move.mean(0), 3)}")
+    return (
+        DataLoader(sets["train"], batch_size=batch_size, shuffle=True),
+        DataLoader(sets["val"], batch_size=batch_size),
+        DataLoader(sets["test"], batch_size=batch_size),
+        stats,
+    )
 
-    train_loader = DataLoader(sets["train"], batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(sets["val"], batch_size=batch_size)
-    test_loader = DataLoader(sets["test"], batch_size=batch_size)
-    return train_loader, val_loader, test_loader, stats
+
+def get_dataloaders(window=10, horizon=5, batch_size=64, train_frac=0.70, val_frac=0.15, verbose=True):
+    """Simple split in time order (train | val | test), no sample can touch two splits."""
+    df = load_table()
+    n = len(df)
+    a, b = int(n * train_frac), int(n * (train_frac + val_frac))
+    parts = {"train": df[:a], "val": df[a:b].reset_index(drop=True), "test": df[b:].reset_index(drop=True)}
+    return make_loaders(parts, window, horizon, batch_size, verbose)
+
+
+def get_fold(fold, n_folds=5, window=10, horizon=5, batch_size=64, val_frac=0.12, verbose=True):
+    """
+    Blocked time-series cross-validation.
+    The recording is cut in n_folds consecutive blocks. Fold k tests on block k and trains on the rest.
+    A gap of window+horizon frames is removed on both sides of the test block, so no train sample
+    (its inputs or its future targets) touches it. The last val_frac of the remaining frames is the
+    validation block (for early stopping only), again with a gap between it and the train frames.
+    """
+    df = load_table()
+    n = len(df)
+
+    edges = np.linspace(0, n, n_folds + 1).astype(int)
+    lo, hi = edges[fold], edges[fold + 1]
+    gap = window + horizon
+
+    keep = np.ones(n, dtype=bool)
+    keep[max(lo - gap, 0) : min(hi + gap, n)] = False
+    rows = np.where(keep)[0]
+    n_val = int(len(rows) * val_frac)
+    val_rows = rows[-n_val:]
+    train_rows = rows[: -n_val - gap]
+    test_rows = np.arange(max(lo - window, 0), hi)      # starts earlier only to give the first test samples their history
+
+    def subset(r):
+        sub = df.iloc[r].copy()
+        piece = (sub["pos"].diff() != 1).cumsum()        # a new piece wherever the rows are not consecutive
+        sub["block_id"] = sub["block_id"] * 1000 + piece
+        return sub.reset_index(drop=True)
+
+    parts = {"train": subset(train_rows), "val": subset(val_rows), "test": subset(test_rows)}
+    return make_loaders(parts, window, horizon, batch_size, verbose, tag=f"fold {fold} ")
 
 
 if __name__ == "__main__":
-    train_loader, _, _, _ = get_dataloaders()
+    for fold in range(5):
+        train_loader, _, _, _ = get_fold(fold)
     batch = next(iter(train_loader))
     print({k: tuple(v.shape) for k, v in batch.items()})
