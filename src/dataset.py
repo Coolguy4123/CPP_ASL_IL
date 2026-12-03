@@ -7,36 +7,42 @@ IMU_COLS = [
     "linear_acceleration_x_filtered", "linear_acceleration_y_filtered", "linear_acceleration_z_filtered",
     "angular_velocity_x_filtered", "angular_velocity_y_filtered", "angular_velocity_z_filtered",
 ]
-CTRL_COLS = ["steering", "throttle", "speed_mps", "yaw_rate_rps"]
-TARGET_COLS = ["move_stop", "steering"]
+STATE_COLS = ["speed_mps", "yaw_rate_rps"]     # what the vehicle measures about itself
 
 
 class ILDataset(Dataset):
     """
-    One sample = a window of the last `window` frames, ending at frame t.
+    One sample, at time t:
 
-    imu  : IMU of frames t-window+1 .. t       -> (window, 6)
-    ctrl : controls of frames t-window .. t-1  -> (window, 4)   (shifted by one so the
-           current action is never an input, otherwise move_stop leaks through throttle)
-    y    : [move_stop, steering] at frame t    -> (2,)
+    input
+      imu   : the IMU of frames t-window+1 .. t               -> (window, 6)
+      state : measured speed and yaw rate of frames t-window .. t-1   -> (window, 2)
+              (one frame older than the IMU on purpose, so the speed of "now" cannot give the answer away)
+              The operator's commands are NOT an input: the robot will not have them.
+
+    output (the same question for the next `horizon` frames, 0.2 s apart)
+      move  : move_stop at t, t+1, ..., t+horizon-1   (1 = move, 0 = stop)  -> (horizon,)
+      steer : steering  at t, t+1, ..., t+horizon-1                         -> (horizon,)
     """
 
-    def __init__(self, df, window, stats):
+    def __init__(self, df, window, horizon, stats):
         self.window = window
+        self.horizon = horizon
 
-        # normalize with the train statistics
+        # normalize the inputs with the train statistics
         imu = (df[IMU_COLS].to_numpy() - stats["imu_mean"]) / stats["imu_std"]
-        ctrl = (df[CTRL_COLS].to_numpy() - stats["ctrl_mean"]) / stats["ctrl_std"]
+        state = (df[STATE_COLS].to_numpy() - stats["state_mean"]) / stats["state_std"]
         self.imu = imu.astype(np.float32)
-        self.ctrl = ctrl.astype(np.float32)
-        self.y = df[TARGET_COLS].to_numpy(dtype=np.float32)
+        self.state = state.astype(np.float32)
+        self.move = df["move_stop"].to_numpy(dtype=np.float32)
+        self.steer = df["steering"].to_numpy(dtype=np.float32)
+        self.speed_raw = df["speed_mps"].to_numpy()
 
-        # a window needs window+1 rows (ctrl history reaches one frame further back)
-        # and all of them must be in the same block (no time gap inside)
+        # a sample needs frames t-window .. t+horizon-1, all in the same block (no time gap inside)
         block = df["block_id"].to_numpy()
         self.ends = [
-            t for t in range(window, len(df))
-            if block[t - window] == block[t]
+            t for t in range(window, len(df) - horizon + 1)
+            if block[t - window] == block[t + horizon - 1]
         ]
 
     def __len__(self):
@@ -44,14 +50,23 @@ class ILDataset(Dataset):
 
     def __getitem__(self, i):
         t = self.ends[i]
-        imu = self.imu[t - self.window + 1 : t + 1]
-        ctrl = self.ctrl[t - self.window : t]
-        y = self.y[t]
-        return torch.from_numpy(imu), torch.from_numpy(ctrl), torch.from_numpy(y)
+        future = slice(t, t + self.horizon)
+        return {
+            "imu": torch.from_numpy(self.imu[t - self.window + 1 : t + 1]),
+            "state": torch.from_numpy(self.state[t - self.window : t]),
+            "move": torch.from_numpy(self.move[future]),
+            "steer": torch.from_numpy(self.steer[future]),
+        }
 
-    def targets(self):
-        """All targets in dataset order, handy for class weights."""
-        return self.y[self.ends]
+    def future(self):
+        """True move and steering of every sample, shape (N, horizon). For evaluation."""
+        idx = np.array(self.ends)[:, None] + np.arange(self.horizon)
+        return self.move[idx], self.steer[idx]
+
+    def previous(self):
+        """Move, steering and raw speed of the frame before t. For the baselines."""
+        prev = np.array(self.ends) - 1
+        return self.move[prev], self.steer[prev], self.speed_raw[prev]
 
 
 def get_stats(train_df):
@@ -59,15 +74,15 @@ def get_stats(train_df):
     return {
         "imu_mean": train_df[IMU_COLS].mean().to_numpy(),
         "imu_std": train_df[IMU_COLS].std().to_numpy() + 1e-6,
-        "ctrl_mean": train_df[CTRL_COLS].mean().to_numpy(),
-        "ctrl_std": train_df[CTRL_COLS].std().to_numpy() + 1e-6,
+        "state_mean": train_df[STATE_COLS].mean().to_numpy(),
+        "state_std": train_df[STATE_COLS].std().to_numpy() + 1e-6,
     }
 
 
-def get_dataloaders(csv_path="data/IL_ready.csv", window=10, batch_size=64,
-                    train_frac=0.70, val_frac=0.15):
+def get_dataloaders(csv_path="data/IL_ready.csv", window=10, horizon=5, batch_size=64,
+                    train_frac=0.70, val_frac=0.15, verbose=True):
     """
-    Splits the recording in time order (train | val | test), so no window can touch two splits.
+    Splits the recording in time order (train | val | test), so no sample can touch two splits.
     Returns train/val/test loaders and the normalization stats.
     """
     df = pd.read_csv(csv_path).sort_values("time").reset_index(drop=True)
@@ -75,24 +90,23 @@ def get_dataloaders(csv_path="data/IL_ready.csv", window=10, batch_size=64,
     n = len(df)
     a = int(n * train_frac)
     b = int(n * (train_frac + val_frac))
-    train_df, val_df, test_df = df[:a], df[a:b].reset_index(drop=True), df[b:].reset_index(drop=True)
+    parts = {"train": df[:a], "val": df[a:b].reset_index(drop=True), "test": df[b:].reset_index(drop=True)}
 
-    stats = get_stats(train_df)
-    train_ds = ILDataset(train_df, window, stats)
-    val_ds = ILDataset(val_df, window, stats)
-    test_ds = ILDataset(test_df, window, stats)
+    stats = get_stats(parts["train"])
+    sets = {name: ILDataset(part, window, horizon, stats) for name, part in parts.items()}
 
-    for name, ds in [("train", train_ds), ("val", val_ds), ("test", test_ds)]:
-        stops = int((ds.targets()[:, 0] == 0).sum())
-        print(f"{name}: {len(ds)} windows, {stops} stop")
+    if verbose:
+        for name, ds in sets.items():
+            move, _ = ds.future()
+            print(f"{name}: {len(ds)} samples | stop share per step: {np.round(1 - move.mean(0), 3)}")
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=batch_size)
-    test_loader = DataLoader(test_ds, batch_size=batch_size)
+    train_loader = DataLoader(sets["train"], batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(sets["val"], batch_size=batch_size)
+    test_loader = DataLoader(sets["test"], batch_size=batch_size)
     return train_loader, val_loader, test_loader, stats
 
 
 if __name__ == "__main__":
-    train_loader, val_loader, test_loader, stats = get_dataloaders()
-    imu, ctrl, y = next(iter(train_loader))
-    print("imu", imu.shape, "ctrl", ctrl.shape, "y", y.shape)
+    train_loader, _, _, _ = get_dataloaders()
+    batch = next(iter(train_loader))
+    print({k: tuple(v.shape) for k, v in batch.items()})
