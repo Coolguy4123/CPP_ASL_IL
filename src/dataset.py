@@ -99,9 +99,12 @@ def load_table(csv_path="data/IL_ready.csv", reasons_path="data/stop_reasons_dra
     """
     The recording sorted by time, with
       pos      : position in the sorted recording
+      row      : row in the csv file (the notebook uses it to find the cached image features)
       label_ok : False on the frames of stop runs we do not trust as decisions
     """
-    df = pd.read_csv(csv_path).sort_values("time").reset_index(drop=True)
+    df = pd.read_csv(csv_path)
+    df["row"] = np.arange(len(df))
+    df = df.sort_values("time").reset_index(drop=True)
     df["pos"] = np.arange(len(df))
 
     df["label_ok"] = True

@@ -58,7 +58,7 @@ def compute(d, sel):
     """Every number of the tables, for the samples `sel`. Each value is a vector with one entry per step."""
     out = {k: np.full(HORIZON, np.nan) for k in [
         "rule_recall", "rule_far", "rule_prauc", "model_recall_matched", "model_recall_far", "model_prauc",
-        "mae_zero", "mae_turn", "mae_model", "mae_delta"]}
+        "new_recall_far", "new_prauc", "mae_zero", "mae_turn", "mae_model", "mae_delta"]}
 
     for h in range(HORIZON):
         stop_true = 1 - d["move"][sel, h].astype(int)
@@ -83,6 +83,15 @@ def compute(d, sel):
         out["model_prauc"][h] = np.mean([average_precision(stop_true, s) for s in scores])
         out["model_recall_far"][h] = np.mean([recall_at(s, stop_true, FAR) for s in scores])
         out["model_recall_matched"][h] = np.mean([recall_at(s, stop_true, max(out["rule_far"][h], 1e-3)) for s in scores])
+
+        # stops that are still ahead: the vehicle is moving now (the speed rule says "move").
+        # Here the speed rule catches nothing by definition, so only the model can score.
+        now_moving = rule == 0
+        new_stop = stop_true[now_moving]
+        if new_stop.sum() >= 3 and (new_stop == 0).sum() >= 3:
+            sub = [s[now_moving] for s in scores]
+            out["new_recall_far"][h] = np.mean([recall_at(s, new_stop, FAR) for s in sub])
+            out["new_prauc"][h] = np.mean([average_precision(new_stop, s) for s in sub])
     return out
 
 
@@ -98,18 +107,18 @@ def bootstrap(d):
     return {k: np.array([r[k] for r in runs]) for k in runs[0]}        # each (N_BOOT, horizon)
 
 
-def cell(value, boot_col):
+def cell(value, boot_col, digits):
     if np.isnan(value):
         return "-"
     lo, hi = np.nanpercentile(boot_col, [2.5, 97.5])
-    return f"{value:.2f} [{lo:.2f}, {hi:.2f}]"
+    return f"{value:.{digits}f} [{lo:.{digits}f}, {hi:.{digits}f}]"
 
 
 def make_table(rows, point, boot):
-    table = pd.DataFrame({
-        label: [cell(point[key][h], boot[key][:, h]) for h in range(HORIZON)] for label, key in rows
+    """rows: (label, key, number of decimals)."""
+    return pd.DataFrame({
+        label: [cell(point[key][h], boot[key][:, h], digits) for h in range(HORIZON)] for label, key, digits in rows
     }, index=STEPS).T
-    return table
 
 
 if __name__ == "__main__":
@@ -129,24 +138,35 @@ if __name__ == "__main__":
     print(f"pooled stop threshold at {FAR:.0%} false alarms, per step: {np.round(thr, 2).tolist()}")
 
     stop_table = make_table([
-        ("speed rule: recall (stops caught)", "rule_recall"),
-        ("speed rule: false-alarm rate", "rule_far"),
-        ("MODEL: recall at the speed rule's false-alarm rate", "model_recall_matched"),
-        (f"MODEL: recall at {FAR:.0%} false alarms", "model_recall_far"),
-        ("speed rule: PR-AUC", "rule_prauc"),
-        ("MODEL: PR-AUC", "model_prauc"),
+        ("speed rule: recall (stops caught)", "rule_recall", 2),
+        ("speed rule: false-alarm rate", "rule_far", 2),
+        ("MODEL: recall at the speed rule's false-alarm rate", "model_recall_matched", 2),
+        (f"MODEL: recall at {FAR:.0%} false alarms", "model_recall_far", 2),
+        ("speed rule: PR-AUC", "rule_prauc", 2),
+        ("MODEL: PR-AUC", "model_prauc", 2),
+    ], point, boot)
+
+    # only the samples where the vehicle is still moving now: stops that are still AHEAD
+    new_table = make_table([
+        (f"MODEL: recall at {FAR:.0%} false alarms (speed rule: 0 by definition)", "new_recall_far", 2),
+        ("MODEL: PR-AUC", "new_prauc", 2),
     ], point, boot)
 
     steer_table = make_table([
-        ("predict-zero steering: MAE", "mae_zero"),
-        ("current-turn steering: MAE", "mae_turn"),
-        ("MODEL: MAE", "mae_model"),
-        ("MODEL minus current-turn (below 0 = model better)", "mae_delta"),
+        ("predict-zero steering: MAE", "mae_zero", 3),
+        ("current-turn steering: MAE", "mae_turn", 3),
+        ("MODEL: MAE", "mae_model", 3),
+        ("MODEL minus current-turn (below 0 = model better)", "mae_delta", 4),
     ], point, boot)
 
     pd.set_option("display.width", 250, "display.max_columns", 10, "display.max_colwidth", 60)
     print("\nSTOP DETECTION, per future step\n")
     print(stop_table.to_string())
+    rule_now_moving = d["speed_stop"] == 0
+    new_counts = [int(((1 - d["move"][:, h]) * rule_now_moving[:, h]).sum()) for h in range(HORIZON)]
+    print(f"\nSTOPS STILL AHEAD (samples where the vehicle is moving now; {int(rule_now_moving[:, 0].sum())} such samples)")
+    print(f"stops among them per step: {new_counts}\n")
+    print(new_table.to_string())
     print("\nSTEERING ERROR (mean absolute error on moving steps), per future step\n")
     print(steer_table.to_string())
 
@@ -159,4 +179,5 @@ if __name__ == "__main__":
     print("  steering MAE:             ", np.round(seed_recall[:, 1].std(0), 4).tolist())
 
     stop_table.to_csv("results/chunk_stop.csv")
+    new_table.to_csv("results/chunk_stop_ahead.csv")
     steer_table.to_csv("results/chunk_steering.csv")
