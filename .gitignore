@@ -55,3 +55,6 @@ images/
 .env.*
 !.env.example
 *.log
+
+# Model checkpoints
+checkpoints/
